@@ -1,0 +1,85 @@
+"""C_SPREAD05 / C_SPREAD05_BTC: C ile ayni giris + spread filtresi, C ile ayni cikis."""
+import copy
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import main as app
+
+
+class CSpreadModelTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        state = copy.deepcopy(app.V90_STATE)
+        storage = copy.deepcopy(app.V915_STORAGE)
+        self.addCleanup(lambda: (app.V90_STATE.clear(), app.V90_STATE.update(state)))
+        self.addCleanup(lambda: (app.V915_STORAGE.clear(), app.V915_STORAGE.update(storage)))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name, value in [('V90_LOCK', None), ('C_REMOTE_STORE', None),
+                            ('V90_STATE_PATH', Path(tmp.name) / 'state.json')]:
+            p = patch.object(app, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        app.V90_STATE.update(trades=[], seen={}, signals=0, filter_observations={})
+        app.V915_STORAGE.update(last_restore_status='NOT_ATTEMPTED', last_save_ok=True)
+
+    async def scan(self, bid, btc_up=True):
+        now = int(time.time() * 1000)
+        candles = [dict(close=100. + i * .1, high=100. + i * .1,
+                        volume=10., close_time=now - 1000) for i in range(24)]
+        for c in candles[:11]:
+            c['close'] = 90.
+        candles[-13]['close'] = 100.
+        candles[-1].update(close=104., volume=20.)
+        for c in candles[-7:-1]:
+            c['high'] = 104. / 1.005
+        btc = copy.deepcopy(candles)
+        if not btc_up:
+            btc[-1]['close'] = 95.
+
+        async def get_candles(client, symbol, limit=25):
+            return btc if symbol == 'BTCUSDT' else candles
+        with patch.object(app, 'build_universe', AsyncMock(return_value=[{'symbol': 'TESTUSDT'}])), \
+             patch.object(app, 'get_completed_5m_candles', get_candles), \
+             patch.object(app, 'get_json', AsyncMock(return_value={'askPrice': '104', 'bidPrice': str(bid)})), \
+             patch.object(app, 'v902_notify', AsyncMock()):
+            return await app.v90_scan_once()
+
+    def variants(self):
+        return sorted(t['variant'] for t in app.V90_STATE['trades'])
+
+    async def test_low_spread_opens_c_and_both_arms_with_c_exit(self):
+        await self.scan(103.96)  # spread ~0.038%
+        self.assertEqual(['C', 'C_SPREAD05', 'C_SPREAD05_BTC'], self.variants())
+        for t in app.V90_STATE['trades']:
+            self.assertEqual(app.C_EXIT_VERSION, t['c_exit_version'])
+            self.assertAlmostEqual(104 * (1 - app.C_TRAIL_PCT / 100), t['stop_price'])
+            self.assertFalse(t['orders'])
+
+    async def test_wide_spread_opens_only_c(self):
+        result = await self.scan(103.9)  # spread ~0.096%
+        self.assertEqual(['C'], self.variants())
+        self.assertEqual(1, result['model_filters']['C_SPREAD05']['rejected']['spread_above_005'])
+
+    async def test_btc_negative_blocks_only_btc_arm(self):
+        await self.scan(103.96, btc_up=False)
+        self.assertEqual(['C', 'C_SPREAD05'], self.variants())
+
+    async def test_arms_keep_entering_when_c_review_blocked(self):
+        with patch.object(app, 'c_review_status', lambda: {**app.model_review_status('C', '2099', 150), 'blocked': True}):
+            await self.scan(103.96)
+        self.assertEqual(['C_SPREAD05', 'C_SPREAD05_BTC'], self.variants())
+
+    async def test_arm_exit_uses_c_trail_and_time(self):
+        now = int(time.time() * 1000)
+        t = dict(symbol='TESTUSDT', variant='C_SPREAD05', status='OPEN_SHADOW', entry_price=100.,
+                 entry_ms=now - 121 * 60000, stop_price=97., max_bid=100., min_bid=100.,
+                 c_exit_version=app.C_EXIT_VERSION, c_forward_version=app.C_FORWARD_VERSION)
+        app.V90_STATE['trades'] = [t]
+        with patch.object(app, 'get_json', AsyncMock(return_value={'bidPrice': '100.5'})), \
+             patch.object(app, 'v902_notify', AsyncMock()):
+            await app.v90_monitor(None)
+        self.assertEqual('CLOSED_SHADOW', t['status'])
+        self.assertEqual('TIME120', t['exit_reason'])
