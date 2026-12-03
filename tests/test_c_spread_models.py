@@ -122,3 +122,26 @@ class DailySummaryTests(unittest.TestCase):
         txt = app.daily_summary_text(datetime(2026, 12, 4, 6, tzinfo=timezone.utc))
         for m in ("C:", "C_SPREAD05:", "C_SPREAD05_BTC:", "1/150", "+0.50%", "GERCEK EMIR YOK"):
             self.assertIn(m, txt)
+
+
+class NotifiedPersistenceTests(unittest.TestCase):
+    def test_notified_flags_survive_save_and_load(self):
+        import json, tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "state.json"
+            saved_state = copy.deepcopy(app.V90_STATE)
+            saved_storage = copy.deepcopy(app.V915_STORAGE)
+            try:
+                with patch.object(app, "V90_STATE_PATH", path), patch.object(app, "C_REMOTE_STORE", None):
+                    app.V915_STORAGE.update(last_restore_status="RESTORED")
+                    app.notified_set("pb_review", "DURDURULDU")
+                    app.v903_save_state()
+                    app.V90_STATE["telegram"].pop("notified", None)
+                    self.assertIsNone(app.notified_get("pb_review"))
+                    app.v903_load_state()
+                    self.assertEqual("DURDURULDU", app.notified_get("pb_review"))
+            finally:
+                app.V90_STATE.clear(); app.V90_STATE.update(saved_state)
+                app.V915_STORAGE.clear(); app.V915_STORAGE.update(saved_storage)
