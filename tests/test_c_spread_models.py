@@ -108,3 +108,17 @@ class NonCryptoFilterTests(unittest.TestCase):
         syms = [{"symbol": "XUSDT", "quoteAsset": "USDT", "status": "TRADING", "permissionSets": [["SPOT"]]}]
         self.assertFalse(app.non_crypto_filter_active(syms))
         self.assertFalse(app.is_non_crypto_symbol(syms[0], False))
+class DailySummaryTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = list(app.V90_STATE.get("trades", []))
+
+    def tearDown(self):
+        app.V90_STATE["trades"] = self.saved
+
+    def test_summary_mentions_all_models(self):
+        from datetime import datetime, timezone
+        app.V90_STATE["trades"] = [{"variant": "C_SPREAD05", "status": "CLOSED_SHADOW",
+            "entry_utc": "2026-12-04T00:00:00+00:00", "exit_utc": "2026-12-04T01:00:00+00:00", "net_pct": 0.5}]
+        txt = app.daily_summary_text(datetime(2026, 12, 4, 6, tzinfo=timezone.utc))
+        for m in ("C:", "C_SPREAD05:", "C_SPREAD05_BTC:", "1/150", "+0.50%", "GERCEK EMIR YOK"):
+            self.assertIn(m, txt)

@@ -9,7 +9,7 @@ import os
 import statistics
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import httpx
 from fastapi import FastAPI
 from paper_store import SupabasePaperStore
@@ -1281,6 +1281,49 @@ async def top20_scalp_loop():
         await asyncio.sleep(max(1, TOP20_SCAN_SECONDS - (time.monotonic() - started)))
 
 
+DAILY_SUMMARY_UTC_HOUR = 6  # 09:00 Istanbul
+DAILY_SUMMARY_TASK = None
+
+
+def daily_summary_text(now=None):
+    now = now or datetime.now(timezone.utc)
+    cutoff = (now - timedelta(hours=24)).isoformat()
+    trades = V90_STATE.get("trades", [])
+    lines = [f"ALT GUNLUK OZET {now.strftime('%d.%m.%Y')}", ""]
+    reviews = [("C", c_review_status())] + [(m, spread_review_status(m)) for m in C_SPREAD_MODELS]
+    for name, rv in reviews:
+        mean = rv.get("mean_net_pct")
+        day = [t for t in trades if t.get("variant") == name and t.get("status") == "CLOSED_SHADOW"
+               and str(t.get("exit_utc", "")) >= cutoff and isinstance(t.get("net_pct"), (int, float))]
+        open_n = sum(1 for t in trades if t.get("variant") == name and t.get("status") == "OPEN_SHADOW")
+        day_mean = (sum(t["net_pct"] for t in day) / len(day)) if day else None
+        lines.append(f"{name}: {rv['closed']}/{rv['target']} islem | ort {mean:+.2f}%" if mean is not None
+                     else f"{name}: {rv['closed']}/{rv['target']} islem")
+        lines.append(f"  Son 24s: {len(day)} kapanan" + (f", ort {day_mean:+.2f}%" if day_mean is not None else "")
+                     + f" | Acik: {open_n} | {rv['verdict']}")
+    ka = KEEPALIVE_STATE
+    lines += ["", f"Servis: tarama {V90_STATE.get('scans', 0)}, keepalive {ka['pings']} ping"
+              + (f", hata {ka['last_error']}" if ka.get("last_error") else ""),
+              "PAPER ONLY | GERCEK EMIR YOK"]
+    return "\n".join(lines)
+
+
+async def daily_summary_loop():
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            today = now.date().isoformat()
+            if now.hour >= DAILY_SUMMARY_UTC_HOUR and V90_STATE.get("daily_summary_sent") != today:
+                V90_STATE["daily_summary_sent"] = today
+                await v902_notify(daily_summary_text(now), "DAILY_SUMMARY", "ALL")
+                v903_save_state()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            V90_STATE["last_error"] = "daily_summary: " + type(exc).__name__
+        await asyncio.sleep(300)
+
+
 async def keepalive_loop():
     while True:
         await asyncio.sleep(KEEPALIVE_SECONDS)
@@ -1304,7 +1347,7 @@ async def healthz():
 
 @app.on_event("startup")
 async def v90_startup():
-    global V90_TASK, C_MONITOR_TASK, TOP20_TASK, TOP20_MONITOR_TASK, KEEPALIVE_TASK
+    global V90_TASK, C_MONITOR_TASK, TOP20_TASK, TOP20_MONITOR_TASK, KEEPALIVE_TASK, DAILY_SUMMARY_TASK
     V90_STATE["started_utc"]=utc_now()
     if KEEPALIVE_ENABLED and (KEEPALIVE_TASK is None or KEEPALIVE_TASK.done()):
         KEEPALIVE_TASK = asyncio.create_task(keepalive_loop())
@@ -1323,6 +1366,14 @@ async def v90_startup():
         TOP20_TASK = asyncio.create_task(top20_scalp_loop())
     if TOP20_MONITOR_TASK is None or TOP20_MONITOR_TASK.done():
         TOP20_MONITOR_TASK = asyncio.create_task(TOP20_SCALPER.monitor_loop(__import__(__name__)))
+    if DAILY_SUMMARY_TASK is None or DAILY_SUMMARY_TASK.done():
+        DAILY_SUMMARY_TASK = asyncio.create_task(daily_summary_loop())
+
+
+@app.get("/daily-summary-preview")
+async def daily_summary_preview():
+    return {"text": daily_summary_text(), "last_sent_date": V90_STATE.get("daily_summary_sent"),
+            "send_hour_utc": DAILY_SUMMARY_UTC_HOUR}
 
 
 @app.get("/top20-scalp-status")
@@ -2224,7 +2275,7 @@ async def c_fast_monitor_loop():
 
 @app.on_event("shutdown")
 async def c_paper_shutdown():
-    tasks = [task for task in (V90_TASK, C_MONITOR_TASK, TOP20_TASK, TOP20_MONITOR_TASK, KEEPALIVE_TASK) if task is not None]
+    tasks = [task for task in (V90_TASK, C_MONITOR_TASK, TOP20_TASK, TOP20_MONITOR_TASK, KEEPALIVE_TASK, DAILY_SUMMARY_TASK) if task is not None]
     for task in tasks:
         task.cancel()
     if tasks:
