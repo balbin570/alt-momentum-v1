@@ -389,6 +389,15 @@ def v903_save_state():
                 pass
 
 
+def notified_get(key):
+    """Tek seferlik bildirim bayraklari; telegram altinda kaydedilir, yeniden baslatmada korunur."""
+    return V90_STATE["telegram"].setdefault("notified", {}).get(key)
+
+
+def notified_set(key, value):
+    V90_STATE["telegram"].setdefault("notified", {})[key] = value
+
+
 def v903_load_state():
     V915_STORAGE["last_restore_utc"] = utc_now()
     try:
@@ -416,7 +425,7 @@ def v903_load_state():
             V90_STATE["filter_observations"] = observations
         tg = saved.get("telegram", {})
         if isinstance(tg, dict):
-            for k in ("sent", "failed", "last"):
+            for k in ("sent", "failed", "last", "notified"):
                 if k in tg:
                     V90_STATE["telegram"][k] = tg[k]
         V915_STORAGE["restored_trades"] = len(V90_STATE["trades"])
@@ -845,16 +854,18 @@ async def v90_scan_once():
                 await v90_monitor(client)
                 await cconfirm1_monitor(client)  # finish existing pending confirmations; no new ones
                 c_review = c_review_status()
-                if c_review["complete"] and not V90_STATE.get("c_review_notified"):
-                    V90_STATE["c_review_notified"] = c_review["verdict"]
+                if c_review["complete"] and not notified_get("c_review"):
+                    notified_set("c_review", c_review["verdict"])
+                    v903_save_state()
                     await v902_notify(f"ALT C DEGERLENDIRME ({c_review['closed']} islem)\n"
                                       f"Ortalama net: {c_review['mean_net_pct']:+.3f}%\n"
                                       f"Karar: {c_review['verdict']}"
                                       + ("\nYeni C girisleri durduruldu. GERCEK EMIR YOK." if c_review["blocked"] else ""),
                                       "C_REVIEW", "C")
                 pb_review = pullback_review_status()
-                if pb_review["complete"] and not V90_STATE.get("pb_review_notified"):
-                    V90_STATE["pb_review_notified"] = pb_review["verdict"]
+                if pb_review["complete"] and not notified_get("pb_review"):
+                    notified_set("pb_review", pb_review["verdict"])
+                    v903_save_state()
                     await v902_notify(f"ALT C-PULLBACK DEGERLENDIRME ({pb_review['closed']} islem)\n"
                                       f"Ortalama net: {pb_review['mean_net_pct']:+.3f}%\n"
                                       f"Karar: {pb_review['verdict']}"
@@ -862,9 +873,10 @@ async def v90_scan_once():
                                       "PB_REVIEW", C_PULLBACK_MODEL)
                 spread_reviews = {m: spread_review_status(m) for m in C_SPREAD_MODELS}
                 for m, rv in spread_reviews.items():
-                    flag = f"spread_review_notified_{m}"
-                    if rv["complete"] and not V90_STATE.get(flag):
-                        V90_STATE[flag] = rv["verdict"]
+                    flag = f"spread_review_{m}"
+                    if rv["complete"] and not notified_get(flag):
+                        notified_set(flag, rv["verdict"])
+                        v903_save_state()
                         await v902_notify(f"ALT {m} DEGERLENDIRME ({rv['closed']} islem)\n"
                                           f"Ortalama net: {rv['mean_net_pct']:+.3f}%\n"
                                           f"Karar: {rv['verdict']}"
@@ -1313,8 +1325,8 @@ async def daily_summary_loop():
         try:
             now = datetime.now(timezone.utc)
             today = now.date().isoformat()
-            if now.hour >= DAILY_SUMMARY_UTC_HOUR and V90_STATE.get("daily_summary_sent") != today:
-                V90_STATE["daily_summary_sent"] = today
+            if now.hour >= DAILY_SUMMARY_UTC_HOUR and notified_get("daily_summary") != today:
+                notified_set("daily_summary", today)
                 await v902_notify(daily_summary_text(now), "DAILY_SUMMARY", "ALL")
                 v903_save_state()
         except asyncio.CancelledError:
@@ -1372,7 +1384,7 @@ async def v90_startup():
 
 @app.get("/daily-summary-preview")
 async def daily_summary_preview():
-    return {"text": daily_summary_text(), "last_sent_date": V90_STATE.get("daily_summary_sent"),
+    return {"text": daily_summary_text(), "last_sent_date": notified_get("daily_summary"),
             "send_hour_utc": DAILY_SUMMARY_UTC_HOUR}
 
 
