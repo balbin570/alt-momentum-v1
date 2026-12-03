@@ -238,6 +238,13 @@ V90_STATE = {"started_utc": None, "last_scan": None, "last_error": None,
              "telegram": {"configured": bool(V22_TG_TOKEN and V22_TG_CHAT_ID), "sent": 0, "failed": 0, "last": None},
              "frozen_legacy": ["V32", "V32.2", "V32.3-B", "V89.4", "V89-100", "BIG_MOVE_V5"]}
 V90_TASK = None
+KEEPALIVE_TASK = None
+# Render ucretsiz plan 15 dk istek gelmezse servisi uyutur; uyurken tarama ve stop takibi durur.
+# Servis kendi genel adresine 10 dakikada bir istek atar. KEEPALIVE=0 ile kapatilir.
+KEEPALIVE_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+KEEPALIVE_ENABLED = os.getenv("KEEPALIVE", "1") != "0" and bool(KEEPALIVE_URL)
+KEEPALIVE_SECONDS = 600
+KEEPALIVE_STATE = {"enabled": KEEPALIVE_ENABLED, "pings": 0, "failures": 0, "last_utc": None, "last_error": None}
 C_MONITOR_TASK = None
 TOP20_TASK = None
 TOP20_MONITOR_TASK = None
@@ -277,7 +284,17 @@ C_SHADOW_MODELS = ("C_SHADOW_MOM1", "C_SHADOW_V4_C_EXIT")
 C_MORE_ENTRY_MODELS = ('C_5M_MORE_ENTRIES_V1', 'C_10M_MORE_ENTRIES_V1')
 C_ACTIVE_MORE_ENTRY_MODELS = ()  # 2026-11-24: kullanici istegiyle yeni giris kapali (5m ve 10m); acik islemlerin cikis takibi surer
 C_ACTIVE_EARLY_SHADOW_MODELS = ()  # 2026-11-24: kullanici istegiyle yeni giris kapali; acik islemlerin cikis takibi surer
-C_ENTRY_MODELS = V93_ALL_ACTIVE + C_ACTIVE_MORE_ENTRY_MODELS  # yalniz C (ve ayri dongude C-PULLBACK-5M-V1) yeni giris acar
+# 2026-12-03 (kullanici onayi): C ile ayni giris ve cikis, ek filtreli iki bagimsiz paper kohortu.
+# C'nin 150 islem degerlendirmesinden etkilenmez; kendi 150 islem kurali vardir.
+# Hipotez kaynagi: 580 C islemi (spread<0.05: ort +0.11%, stop orani %12 / spread>=0.05: ort -0.48%, stop %31).
+C_SPREAD05 = "C_SPREAD05"
+C_SPREAD05_BTC = "C_SPREAD05_BTC"
+C_SPREAD_MODELS = (C_SPREAD05, C_SPREAD05_BTC)
+C_SPREAD_MAX_PCT = 0.05
+C_SPREAD_REVIEW_START_UTC = "2026-12-03T19:00:00+00:00"
+C_SPREAD_REVIEW_TRADES = 150
+C_EXIT_FAMILY = ("C", *C_SPREAD_MODELS)  # C_TRAIL3_TIME120 cikisini paylasanlar
+C_ENTRY_MODELS = V93_ALL_ACTIVE + C_SPREAD_MODELS + C_ACTIVE_MORE_ENTRY_MODELS  # C, spread kohortlari (ve ayri dongude C-PULLBACK-5M-V1) yeni giris acar
 C_PULLBACK_MODEL = 'C-PULLBACK-5M-V1'  # separate paper-only strategy
 C_NEW_VARIANTS = ("C_LADDER3", "C_LADDER4", "C_PROTECT", "C_TRAIL_PRO", "C_TIME_ADAPT")
 C_FROZEN_VARIANTS = ("C_TREND", "C_BE", "C_OBS120", "C_CONFIRM1", *C_NEW_VARIANTS)
@@ -450,6 +467,10 @@ def pullback_review_status():
     return model_review_status(C_PULLBACK_MODEL, PB_REVIEW_START_UTC, PB_REVIEW_TRADES)
 
 
+def spread_review_status(model):
+    return model_review_status(model, C_SPREAD_REVIEW_START_UTC, C_SPREAD_REVIEW_TRADES)
+
+
 async def v902_notify(message, event, symbol):
     # Notifications are best-effort; failures must not change paper trades.
     try:
@@ -558,7 +579,7 @@ async def v90_monitor(client, fast_only=False):
     now_ms = int(time.time()*1000)
     active = [t for t in V90_STATE["trades"] if t["status"] == "OPEN_SHADOW"
               and t.get("variant") not in TOP20_ACTIVE_MODELS
-              and (not fast_only or (t.get("variant") in ("C", *C_SHADOW_MODELS, *C_EARLY_SHADOW_MODELS, *C_MORE_ENTRY_MODELS, C_PULLBACK_MODEL) and
+              and (not fast_only or (t.get("variant") in ("C", *C_SPREAD_MODELS, *C_SHADOW_MODELS, *C_EARLY_SHADOW_MODELS, *C_MORE_ENTRY_MODELS, C_PULLBACK_MODEL) and
                    t.get("c_forward_version") == C_FORWARD_VERSION))]
     for sym in set(t["symbol"] for t in active):
         try:
@@ -610,13 +631,13 @@ async def v90_monitor(client, fast_only=False):
                 continue
             # V95: snapshot earliest available monitored bid at/after 5m and 10m.
             # Capture from baseline C only, without modifying its exits.
-            if t["variant"] == "C":
+            if t["variant"] in C_EXIT_FAMILY:
                 for minute in (5, 10):
                     field = f"early_{minute}m"
                     if field not in t and now_ms >= t["entry_ms"] + minute * 60000:
                         t[field] = {"observed_ms": now_ms,
                                     "gross_pct": round((bid / t["entry_price"] - 1) * 100, 5)}
-            if t["variant"] == "C" and t.get("c_exit_version") == C_EXIT_VERSION:
+            if t["variant"] in C_EXIT_FAMILY and t.get("c_exit_version") == C_EXIT_VERSION:
                 t["trail_active"] = True
                 t["stop_price"] = max(t["stop_price"], t["max_bid"] * (1 - C_TRAIL_PCT / 100))
                 if bid <= t["stop_price"]:
@@ -815,6 +836,16 @@ async def v90_scan_once():
                                       f"Karar: {pb_review['verdict']}"
                                       + ("\nYeni C-PULLBACK girisleri durduruldu. GERCEK EMIR YOK." if pb_review["blocked"] else ""),
                                       "PB_REVIEW", C_PULLBACK_MODEL)
+                spread_reviews = {m: spread_review_status(m) for m in C_SPREAD_MODELS}
+                for m, rv in spread_reviews.items():
+                    flag = f"spread_review_notified_{m}"
+                    if rv["complete"] and not V90_STATE.get(flag):
+                        V90_STATE[flag] = rv["verdict"]
+                        await v902_notify(f"ALT {m} DEGERLENDIRME ({rv['closed']} islem)\n"
+                                          f"Ortalama net: {rv['mean_net_pct']:+.3f}%\n"
+                                          f"Karar: {rv['verdict']}"
+                                          + (f"\nYeni {m} girisleri durduruldu. GERCEK EMIR YOK." if rv["blocked"] else ""),
+                                          "SPREAD_REVIEW", m)
                 universe = (await build_universe(client))[:100]
                 # Only one network scan, three paper valuation models.
                 semaphore = asyncio.Semaphore(3)
@@ -911,18 +942,20 @@ async def v90_scan_once():
                             elif not 1.2 <= vol < 3.5: reason = "volume_range"
                             elif z >= 3.5: reason = "z_extreme"
                             elif not 0.2 <= breakout <= 1.5: reason = "breakout_range"
-                        elif model in ("C", "C_TRAIL", "C_TIME60", "C_MARKET", "C_TREND", *V93_TP_TARGETS, *V93_RISK_MODELS, *V94_MODELS, *V95_MODELS, *V97_TRAIL_MODELS):
+                        elif model in ("C", *C_SPREAD_MODELS, "C_TRAIL", "C_TIME60", "C_MARKET", "C_TREND", *V93_TP_TARGETS, *V93_RISK_MODELS, *V94_MODELS, *V95_MODELS, *V97_TRAIL_MODELS):
                              if model == "C_MARKET" and (btc_ret60 is None or btc_ret60 < 0 or breadth is None or breadth < 0.50):
                                  reason = "market_regime"
+                             if model == C_SPREAD05_BTC and (btc_ret60 is None or btc_ret60 < 0):
+                                 reason = "btc_negative"
                              if model == "C_TREND" and not 3.0 <= ret <= 7.0:
                                  reason = "momentum_range"
                              if model == "C_TREND" and not 1.5 <= vol < 3.5:
                                  reason = "volume_range"
                              if reason is None:
-                                 if not (C_MIN_MOMENTUM if model == "C" else 2.5) <= ret <= 8.0: reason = "momentum_range"
+                                 if not (C_MIN_MOMENTUM if model in C_EXIT_FAMILY else 2.5) <= ret <= 8.0: reason = "momentum_range"
                                  elif not 1.2 <= vol < 3.5: reason = "volume_range"
                                  elif z >= 3.5: reason = "z_extreme"
-                                 elif not 0.2 <= breakout <= (C_ENTRY_BREAKOUT_MAX_PCT if model == "C" else 1.5): reason = "breakout_range"
+                                 elif not 0.2 <= breakout <= (C_ENTRY_BREAKOUT_MAX_PCT if model in C_EXIT_FAMILY else 1.5): reason = "breakout_range"
                         elif model in ("V91_PULLBACK", "V913_PULLBACK_MARKET", "V913_PULLBACK_TRAIL15"):
                             if model == "V913_PULLBACK_MARKET" and (btc_ret60 is None or btc_ret60 < 0 or breadth is None or breadth < 0.50):
                                 reason = "market_regime"
@@ -952,6 +985,8 @@ async def v90_scan_once():
                             # Dedup per model so one model cannot block another.
                             if model == "C" and c_review["blocked"]:
                                 model_rejected[model]["c_review_stop"] += 1
+                            elif model in C_SPREAD_MODELS and spread_reviews[model]["blocked"]:
+                                model_rejected[model]["review_stop"] += 1
                             elif model in V94_MODELS and regimes[model]["mode"] == "PAUSE":
                                 model_rejected[model]["regime_pause"] += 1
                             elif model in V95_MODELS and early_regimes[model]["mode"] == "PAUSE":
@@ -984,6 +1019,11 @@ async def v90_scan_once():
                                 if cm in selected:
                                     selected.remove(cm)
                                     model_rejected[cm]["c_spread"] += 1
+                        if spread >= C_SPREAD_MAX_PCT:
+                            for cm in C_SPREAD_MODELS:
+                                if cm in selected:
+                                    selected.remove(cm)
+                                    model_rejected[cm]["spread_above_005"] += 1
                         if not selected:continue
                         entry_ms=int(time.time()*1000)
                         # Entry-time market regime snapshot, identical for matched shadow arms.
@@ -997,7 +1037,12 @@ async def v90_scan_once():
                                 "stop_price":ask*V97_TRAIL_STOPS.get(variant, V93_RISK_STOPS.get(variant, 0.97)),"spread_pct":round(spread,5),
                                 "chase_pct":round(chase,5),"max_bid":ask,"min_bid":ask,
                                 "tp1_done":False,"trail_active":False,"research_only":True,"be_armed":False}
-                            if variant == "C":
+                            if variant in C_SPREAD_MODELS:
+                                entry_record.update(c_forward_version=C_FORWARD_VERSION,
+                                    exit_monitor_seconds=C_MONITOR_SECONDS,
+                                    c_spread_filter_max_pct=C_SPREAD_MAX_PCT,
+                                    c_spread_btc_filter=(variant == C_SPREAD05_BTC))
+                            if variant in C_EXIT_FAMILY:
                                 entry_record.update(stop_price=ask * (1 - C_TRAIL_PCT / 100),
                                     c_exit_version=C_EXIT_VERSION,
                                     c_entry_version=C_ENTRY_VERSION,
@@ -1051,7 +1096,7 @@ async def v90_scan_once():
                         V90_STATE["signals"]+=1
                         msg = (f"ALT V91 PAPER GIRIS\n{sym} | {', '.join(selected)}\n"
                                f"Giris: {ask:.10g} | Stop: {ask*0.97:.10g}"
-                               + (" (C: %3 takip eden stop, en fazla 120 dk)" if "C" in selected else "") + "\n"
+                               + (" (C: %3 takip eden stop, en fazla 120 dk)" if any(m in selected for m in C_EXIT_FAMILY) else "") + "\n"
                                f"Momentum60: {c['ret60_pct']:+.2f}% | Hacim: {c['volume_ratio']:.2f}x\n"
                                "PAPER ONLY | GERCEK EMIR YOK")
                         v903_save_state()
@@ -1212,10 +1257,33 @@ async def top20_scalp_loop():
         await asyncio.sleep(max(1, TOP20_SCAN_SECONDS - (time.monotonic() - started)))
 
 
+async def keepalive_loop():
+    while True:
+        await asyncio.sleep(KEEPALIVE_SECONDS)
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                await client.get(KEEPALIVE_URL + "/healthz")
+            KEEPALIVE_STATE["pings"] += 1
+            KEEPALIVE_STATE["last_error"] = None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            KEEPALIVE_STATE["failures"] += 1
+            KEEPALIVE_STATE["last_error"] = type(exc).__name__
+        KEEPALIVE_STATE["last_utc"] = utc_now()
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"ok": True}
+
+
 @app.on_event("startup")
 async def v90_startup():
-    global V90_TASK, C_MONITOR_TASK, TOP20_TASK, TOP20_MONITOR_TASK
+    global V90_TASK, C_MONITOR_TASK, TOP20_TASK, TOP20_MONITOR_TASK, KEEPALIVE_TASK
     V90_STATE["started_utc"]=utc_now()
+    if KEEPALIVE_ENABLED and (KEEPALIVE_TASK is None or KEEPALIVE_TASK.done()):
+        KEEPALIVE_TASK = asyncio.create_task(keepalive_loop())
     v903_load_state()
     # Never run a scanner from a missing/corrupt/unwritable historical checkpoint.
     if V915_STORAGE["last_restore_status"] != "RESTORED":
@@ -1241,7 +1309,23 @@ async def top20_scalp_status():
 @app.get("/c-review-status")
 async def c_review_endpoint():
     return {**MODE_INFO, **c_review_status(), "tokenized_stock_tickers_loaded": len(US_STOCK_TICKERS),
-            "pullback": pullback_review_status()}
+            "pullback": pullback_review_status(),
+            "spread_models": {m: spread_review_status(m) for m in C_SPREAD_MODELS}}
+
+
+@app.get("/c-spread-status")
+async def c_spread_status_endpoint():
+    out = {}
+    for m in C_SPREAD_MODELS:
+        rows = [t for t in V90_STATE["trades"] if t.get("variant") == m]
+        out[m] = {"all_time": v90_stats(rows), "review": spread_review_status(m),
+                  "open": [{"symbol": t["symbol"], "entry_utc": t.get("entry_utc"),
+                            "entry_price": t.get("entry_price"), "spread_pct": t.get("spread_pct")}
+                           for t in rows if t.get("status") == "OPEN_SHADOW"]}
+    return {**MODE_INFO, "version": "C_SPREAD_V1", "spread_max_pct": C_SPREAD_MAX_PCT,
+            "entry": "C ile ayni (momentum, hacim, z, breakout) + spread < 0.05%; _BTC ayrica BTC 60dk >= 0",
+            "exit": C_EXIT_VERSION, "keepalive": dict(KEEPALIVE_STATE), "models": out,
+            "note": "Paper only. Filtreler gecmis veriden secildi; ileriye donuk dogrulama bekliyor."}
 
 
 @app.get("/pullback-status")
@@ -2051,7 +2135,7 @@ async def c_fast_monitor_once():
     if V90_LOCK is None:
         V90_LOCK = asyncio.Lock()
     async with V90_LOCK:
-        if not any(t.get("status") == "OPEN_SHADOW" and t.get("variant") in ("C", *C_SHADOW_MODELS)
+        if not any(t.get("status") == "OPEN_SHADOW" and t.get("variant") in ("C", *C_SPREAD_MODELS, *C_SHADOW_MODELS)
                    and t.get("c_forward_version") == C_FORWARD_VERSION for t in V90_STATE["trades"]):
             return
         async with httpx.AsyncClient(timeout=20.) as client:
@@ -2074,7 +2158,7 @@ async def c_fast_monitor_loop():
 
 @app.on_event("shutdown")
 async def c_paper_shutdown():
-    tasks = [task for task in (V90_TASK, C_MONITOR_TASK, TOP20_TASK, TOP20_MONITOR_TASK) if task is not None]
+    tasks = [task for task in (V90_TASK, C_MONITOR_TASK, TOP20_TASK, TOP20_MONITOR_TASK, KEEPALIVE_TASK) if task is not None]
     for task in tasks:
         task.cancel()
     if tasks:
