@@ -1313,6 +1313,46 @@ async def c_review_endpoint():
             "spread_models": {m: spread_review_status(m) for m in C_SPREAD_MODELS}}
 
 
+def top_gainers_from(exchange_info, tickers, limit=20, min_quote_volume=100_000):
+    """Aktif USDT spot coinleri 24s degisime gore siralar; stablecoin, kaldiracli ve hisse tokenleri haric."""
+    tmap = {x.get("symbol"): x for x in tickers if isinstance(x, dict)}
+    rows = []
+    for s in exchange_info.get("symbols", []):
+        base = s.get("baseAsset")
+        if (s.get("quoteAsset") != "USDT" or s.get("status") != "TRADING"
+                or not s.get("isSpotTradingAllowed", False)
+                or not valid_base(base) or is_tokenized_stock(base)):
+            continue
+        t = tmap.get(s.get("symbol"))
+        if not t:
+            continue
+        try:
+            qv, ch, last = float(t["quoteVolume"]), float(t["priceChangePercent"]), float(t["lastPrice"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if qv < min_quote_volume:
+            continue
+        rows.append({"symbol": s["symbol"], "change_24h_pct": round(ch, 3), "last_price": last,
+                     "quote_volume_usdt": round(qv), "trades": t.get("count")})
+    rows.sort(key=lambda r: r["change_24h_pct"], reverse=True)
+    return rows[:limit]
+
+
+@app.get("/top-gainers")
+async def top_gainers_endpoint(limit: int = 20, min_volume: float = 100_000):
+    """Salt okunur: Binance 24s en cok yukselen USDT coinleri. Strateji/islem yok."""
+    limit = max(1, min(limit, 100))
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        info, tickers = await asyncio.gather(get_json(client, "/api/v3/exchangeInfo"),
+                                             get_json(client, "/api/v3/ticker/24hr"))
+    btc = next((t for t in tickers if t.get("symbol") == "BTCUSDT"), {})
+    return {"utc": utc_now(), "source": BINANCE + "/api/v3/ticker/24hr",
+            "filters": {"quote": "USDT", "status": "TRADING", "min_quote_volume_usdt": min_volume,
+                        "excluded": "stablecoin, UP/DOWN/BULL/BEAR, tokenize hisse"},
+            "btc_change_24h_pct": float(btc["priceChangePercent"]) if btc.get("priceChangePercent") else None,
+            "top": top_gainers_from(info, tickers, limit, min_volume)}
+
+
 @app.get("/c-spread-status")
 async def c_spread_status_endpoint():
     out = {}

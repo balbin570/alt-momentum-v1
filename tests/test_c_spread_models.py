@@ -83,3 +83,18 @@ class CSpreadModelTests(unittest.IsolatedAsyncioTestCase):
             await app.v90_monitor(None)
         self.assertEqual('CLOSED_SHADOW', t['status'])
         self.assertEqual('TIME120', t['exit_reason'])
+
+
+class TopGainersTests(unittest.TestCase):
+    def test_filters_and_sorts(self):
+        info = {"symbols": [
+            {"symbol": s, "baseAsset": s[:-4], "quoteAsset": "USDT", "status": st, "isSpotTradingAllowed": True}
+            for s, st in [("AAAUSDT", "TRADING"), ("BBBUSDT", "TRADING"), ("OLDUSDT", "BREAK"),
+                          ("LOWUSDT", "TRADING"), ("AAPLBUSDT", "TRADING")]]}
+        tick = [{"symbol": "AAAUSDT", "priceChangePercent": "5", "lastPrice": "1", "quoteVolume": "200000", "count": 1},
+                {"symbol": "BBBUSDT", "priceChangePercent": "12", "lastPrice": "2", "quoteVolume": "300000", "count": 1},
+                {"symbol": "OLDUSDT", "priceChangePercent": "90", "lastPrice": "1", "quoteVolume": "900000", "count": 1},
+                {"symbol": "LOWUSDT", "priceChangePercent": "50", "lastPrice": "1", "quoteVolume": "10", "count": 1},
+                {"symbol": "AAPLBUSDT", "priceChangePercent": "40", "lastPrice": "1", "quoteVolume": "900000", "count": 1}]
+        r = app.top_gainers_from(info, tick)
+        self.assertEqual(["BBBUSDT", "AAAUSDT"], [x["symbol"] for x in r])
