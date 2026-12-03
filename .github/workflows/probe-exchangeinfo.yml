@@ -1,0 +1,14 @@
+name: Probe exchangeInfo
+on:
+  push:
+    branches: [claude/topgainer-research]
+    paths: [research/probe_exchangeinfo.py, .github/workflows/probe-exchangeinfo.yml]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: python research/probe_exchangeinfo.py
