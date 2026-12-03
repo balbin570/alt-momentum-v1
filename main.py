@@ -83,6 +83,26 @@ def is_tokenized_stock(base):
     return len(b) >= 3 and b.endswith("B") and b[:-1] in US_STOCK_TICKERS
 
 
+# 2026-12-03: Binance tokenize hisse/ETF ve sarmalanmis/stable tokenlerde (127 sembol, orn. ANTB, QNTB,
+# KORUB, AAPLB, USDE, WBETH) TRD_GRP_024 izin grubu yok; tum kripto coinlerde var. Isim listesi
+# yeni hisse tokenlerini kaciriyordu. Grup cogunlukta degilse (Binance yapiyi degistirirse) filtre devre disi.
+CRYPTO_PERMISSION_GROUP = "TRD_GRP_024"
+
+
+def symbol_permission_groups(s):
+    return {g for group in (s.get("permissionSets") or []) for g in group} | set(s.get("permissions") or [])
+
+
+def non_crypto_filter_active(symbols):
+    usdt = [s for s in symbols if s.get("quoteAsset") == "USDT" and s.get("status") == "TRADING"]
+    have = sum(CRYPTO_PERMISSION_GROUP in symbol_permission_groups(s) for s in usdt)
+    return bool(usdt) and have >= 0.5 * len(usdt)
+
+
+def is_non_crypto_symbol(s, filter_active=True):
+    return filter_active and CRYPTO_PERMISSION_GROUP not in symbol_permission_groups(s)
+
+
 def valid_base(base):
     return bool(base) and base not in EXCLUDED_BASES and not base.endswith(("UP","DOWN","BULL","BEAR"))
 
@@ -104,6 +124,7 @@ async def _build_universe_uncached(client):
     }
 
     results = []
+    perm_filter = non_crypto_filter_active(exchange_info.get("symbols", []))
 
     for s in exchange_info.get("symbols", []):
         symbol = s.get("symbol")
@@ -111,6 +132,9 @@ async def _build_universe_uncached(client):
         quote = s.get("quoteAsset")
 
         if base and is_tokenized_stock(base):
+            continue
+
+        if is_non_crypto_symbol(s, perm_filter):
             continue
 
         if quote != "USDT":
@@ -1317,11 +1341,13 @@ def top_gainers_from(exchange_info, tickers, limit=20, min_quote_volume=100_000)
     """Aktif USDT spot coinleri 24s degisime gore siralar; stablecoin, kaldiracli ve hisse tokenleri haric."""
     tmap = {x.get("symbol"): x for x in tickers if isinstance(x, dict)}
     rows = []
+    perm_filter = non_crypto_filter_active(exchange_info.get("symbols", []))
     for s in exchange_info.get("symbols", []):
         base = s.get("baseAsset")
         if (s.get("quoteAsset") != "USDT" or s.get("status") != "TRADING"
                 or not s.get("isSpotTradingAllowed", False)
-                or not valid_base(base) or is_tokenized_stock(base)):
+                or not valid_base(base) or is_tokenized_stock(base)
+                or is_non_crypto_symbol(s, perm_filter)):
             continue
         t = tmap.get(s.get("symbol"))
         if not t:

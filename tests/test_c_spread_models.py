@@ -88,13 +88,23 @@ class CSpreadModelTests(unittest.IsolatedAsyncioTestCase):
 class TopGainersTests(unittest.TestCase):
     def test_filters_and_sorts(self):
         info = {"symbols": [
-            {"symbol": s, "baseAsset": s[:-4], "quoteAsset": "USDT", "status": st, "isSpotTradingAllowed": True}
-            for s, st in [("AAAUSDT", "TRADING"), ("BBBUSDT", "TRADING"), ("OLDUSDT", "BREAK"),
-                          ("LOWUSDT", "TRADING"), ("AAPLBUSDT", "TRADING")]]}
+            {"symbol": s, "baseAsset": s[:-4], "quoteAsset": "USDT", "status": st, "isSpotTradingAllowed": True,
+             "permissionSets": [g]}
+            for s, st, g in [("AAAUSDT", "TRADING", ["SPOT", "TRD_GRP_024"]), ("BBBUSDT", "TRADING", ["SPOT", "TRD_GRP_024"]),
+                             ("OLDUSDT", "BREAK", ["SPOT", "TRD_GRP_024"]), ("LOWUSDT", "TRADING", ["SPOT", "TRD_GRP_024"]),
+                             ("AAPLBUSDT", "TRADING", ["SPOT"]), ("ANTBUSDT", "TRADING", ["SPOT"])]]}
         tick = [{"symbol": "AAAUSDT", "priceChangePercent": "5", "lastPrice": "1", "quoteVolume": "200000", "count": 1},
                 {"symbol": "BBBUSDT", "priceChangePercent": "12", "lastPrice": "2", "quoteVolume": "300000", "count": 1},
                 {"symbol": "OLDUSDT", "priceChangePercent": "90", "lastPrice": "1", "quoteVolume": "900000", "count": 1},
                 {"symbol": "LOWUSDT", "priceChangePercent": "50", "lastPrice": "1", "quoteVolume": "10", "count": 1},
-                {"symbol": "AAPLBUSDT", "priceChangePercent": "40", "lastPrice": "1", "quoteVolume": "900000", "count": 1}]
+                {"symbol": "AAPLBUSDT", "priceChangePercent": "40", "lastPrice": "1", "quoteVolume": "900000", "count": 1},
+                {"symbol": "ANTBUSDT", "priceChangePercent": "30", "lastPrice": "1", "quoteVolume": "900000", "count": 1}]
         r = app.top_gainers_from(info, tick)
         self.assertEqual(["BBBUSDT", "AAAUSDT"], [x["symbol"] for x in r])
+
+
+class NonCryptoFilterTests(unittest.TestCase):
+    def test_disabled_when_group_missing_everywhere(self):
+        syms = [{"symbol": "XUSDT", "quoteAsset": "USDT", "status": "TRADING", "permissionSets": [["SPOT"]]}]
+        self.assertFalse(app.non_crypto_filter_active(syms))
+        self.assertFalse(app.is_non_crypto_symbol(syms[0], False))
