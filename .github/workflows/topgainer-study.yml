@@ -1,0 +1,20 @@
+name: Top-gainer study
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/topgainer-research]
+    paths: [research/topgainer_study.py, .github/workflows/topgainer-study.yml]
+jobs:
+  study:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: python research/topgainer_study.py
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: topgainer-study
+          path: research/results/topgainer/
